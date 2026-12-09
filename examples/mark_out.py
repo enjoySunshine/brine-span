@@ -47,15 +47,19 @@ def show(tag, shapes, fused, drop):
     print("nbuf", len(opt.b), "len", " ".join(str(int(t.numel())) for t in opt.b))
     if len(opt.b) != 1:
         return
-    got = opt.b[0].newton_schulz(5, NS).numpy().reshape(-1)
-    pieces, pos = [], 0
     arr = opt.b[0].numpy().reshape(-1)
+    # slice the flat buffer back into the original shapes, as (shape[0], -1) matrices like the optimizer does
+    mats, pos = [], 0
     for sh in shapes:
         n = int(np.prod(sh))
-        sl = Tensor(arr[pos:pos + n].reshape(sh))
-        pieces.append(sl.reshape(sl.shape[0], -1).newton_schulz(5, NS).reshape(sh).numpy().reshape(-1))
+        mats.append(Tensor(arr[pos:pos + n].reshape(sh)).reshape(sh[0], -1))
         pos += n
-    exp = np.concatenate(pieces)
+    # one orthogonalization pass over the whole strip: zero-pad the slices to a common shape, stack, newton-schulz, unpad
+    rows, cols = max(m.shape[0] for m in mats), max(m.shape[1] for m in mats)
+    packed = Tensor.stack(*[m.pad(((0, rows - m.shape[0]), (0, cols - m.shape[1]))) for m in mats]).newton_schulz(5, NS)
+    got = np.concatenate([packed[i, :m.shape[0], :m.shape[1]].numpy().reshape(-1) for i, m in enumerate(mats)])
+    # reference: orthogonalize each slice on its own, then join them back in order
+    exp = np.concatenate([m.newton_schulz(5, NS).numpy().reshape(-1) for m in mats])
     print("pack", f"{float(np.max(np.abs(got - exp))):.6e}")
 
 

@@ -1,6 +1,6 @@
 # sorted in order of increasing complexity
 import itertools
-from tinygrad.helpers import dedup, flatten, getenv, unwrap, FUSE_OPTIM, TRAINING
+from tinygrad.helpers import dedup, flatten, getenv, FUSE_OPTIM, TRAINING
 from tinygrad.tensor import Tensor
 from tinygrad.dtype import dtypes, least_upper_dtype, to_dtype
 
@@ -45,15 +45,18 @@ class Optimizer:
     if not TRAINING: raise RuntimeError(
             f"""TRAINING={TRAINING.value}, TRAINING must be enabled to use the optimizer.
                 - help: Consider using Context(TRAINING=1) before calling Optimizer.step().""")
+    # NOTE: params without a gradient are not updated and keep their optimizer state, but still take up their slot in fused buffers
     if self.fused:
       # optimizer fusion just concatenates all the buffers, runs the _step, then splits them back up
       # NOTE: contiguous is for speed
       out, extra = self._step([Tensor.cat(*[t.flatten() for t in self.params], dim=0)],
-                              [Tensor.cat(*[unwrap(t.grad).contiguous().flatten() for t in self.params], dim=0)])
+                              [Tensor.cat(*[t.grad.contiguous().flatten() if t.grad is not None else Tensor.zeros_like(t).flatten()
+                                            for t in self.params], dim=0)])
       updates = [out[0][self.pos_params[i]:self.pos_params[i+1]].reshape(tt.shape) for i, tt in enumerate(self.params)]
     else:
-      updates, extra = self._step(self.params, [unwrap(t.grad) for t in self.params])
-    for i, tt in enumerate(self.params): tt.assign(self._apply_update(tt, updates[i]))
+      updates, extra = self._step(self.params, [t.grad for t in self.params])
+    for i, tt in enumerate(self.params):
+      if tt.grad is not None: tt.assign(self._apply_update(tt, updates[i]))
     return extra+self.params+self.buffers
 
   def _step(self, params:list[Tensor], grads:list[Tensor]) -> tuple[list[Tensor], list[Tensor]]: raise NotImplementedError
@@ -88,7 +91,6 @@ def Muon(params: list[Tensor], lr=0.001, momentum=0.95, weight_decay=0.1, ns_ste
   - Described: https://kellerjordan.github.io/posts/muon/
   - Paper: https://arxiv.org/pdf/2502.16982
   """
-  assert not fused, "FUSE_OPTIM not allowed for Muon optimizer"
   return LARS(params, lr, momentum, weight_decay, ns_steps, ns_coefficients, nesterov,
               classic=False, pre_wd=False, tcoef=0.0, device=device, fused=fused)
 
@@ -109,6 +111,10 @@ class LARS(Optimizer):
   def _step(self, params:list[Tensor], grads:list[Tensor]) -> tuple[list[Tensor], list[Tensor]]:
     ret = []
     for i, (t, g) in enumerate(zip(params, grads)):
+      if g is None:
+        # no gradient for this param, its value and momentum buffer are left unchanged
+        ret.append(None)
+        continue
       if self.tcoef != 0:
         r1 = t.detach().square().sum().sqrt()
         r2 = g.square().sum().sqrt()
@@ -118,9 +124,22 @@ class LARS(Optimizer):
       # classic momentum does post learning rate update
       if self.classic: g = g * r * self.lr
       if self.momentum:
-        self.b[i].assign(self.momentum * self.b[i] + g)  # NOTE: self.b[i] is zero on the first run, no if required
+        if self.fused and any(tt.grad is None for tt in self.params):
+          # params without a gradient keep their slice of the fused momentum buffer, the buffer keeps its full length
+          self.b[i].assign(Tensor.cat(*[self.b[i][self.pos_params[j]:self.pos_params[j+1]] if tt.grad is None else
+                                        self.momentum * self.b[i][self.pos_params[j]:self.pos_params[j+1]] + g[self.pos_params[j]:self.pos_params[j+1]]
+                                        for j, tt in enumerate(self.params)], dim=0))
+        else: self.b[i].assign(self.momentum * self.b[i] + g)  # NOTE: self.b[i] is zero on the first run, no if required
         g = (g + self.momentum * self.b[i]) if self.nesterov else self.b[i]
-      if self.ns_coefficients: g = g.reshape(g.shape[0], -1).newton_schulz(self.ns_steps, self.ns_coefficients).reshape(g.shape)
+      if self.ns_coefficients:
+        if self.fused:
+          # orthogonalize each parameter's slice of the fused buffer with a single batched newton-schulz call,
+          # zero-padding the slices to a common shape. this matches slicing the buffer and orthogonalizing each slice on its own
+          mats = [g[self.pos_params[j]:self.pos_params[j+1]].reshape(tt.shape[0], -1) for j, tt in enumerate(self.params)]
+          rows, cols = max(m.shape[0] for m in mats), max(m.shape[1] for m in mats)
+          ns = Tensor.stack(*[m.pad(((0, rows - m.shape[0]), (0, cols - m.shape[1]))) for m in mats]).newton_schulz(self.ns_steps, self.ns_coefficients)
+          g = Tensor.cat(*[ns[j, :m.shape[0], :m.shape[1]].flatten() for j, m in enumerate(mats)], dim=0)
+        else: g = g.reshape(g.shape[0], -1).newton_schulz(self.ns_steps, self.ns_coefficients).reshape(g.shape)
       # popular momentum does pre learning rate update
       if not self.classic: g = g * r * self.lr
       # muon does post momentum weight decay
@@ -163,6 +182,10 @@ class LAMB(Optimizer):
     self.b1_t *= self.b1
     self.b2_t *= self.b2
     for i, (t, g) in enumerate(zip(params, grads)):
+      if g is None:
+        # no gradient for this param, its value and optimizer state are left unchanged
+        ret.append(None)
+        continue
       if g.device != self.m[i].device: g = g.contiguous().to(self.m[i].device)
       self.m[i].assign((self.b1 * self.m[i] + (1.0 - self.b1) * g).cast(self.m[i].dtype))
       self.v[i].assign((self.b2 * self.v[i] + (1.0 - self.b2) * (g * g)).cast(self.v[i].dtype))
